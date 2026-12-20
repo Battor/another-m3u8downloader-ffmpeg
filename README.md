@@ -9,7 +9,7 @@ Windows x64 静态链接的 FFmpeg（`ffmpeg.exe` / `ffprobe.exe`），产物供
 | 平台 | 配置目录 | 流水线文件 | 触发方式 | 产物 |
 |---|---|---|---|---|
 | GitHub Actions | `.github/` | `.github/workflows/build.yml` | Actions 页面 **Run workflow**（手动） | GitHub Release + workflow artifact |
-| Gitee Go | `.workflow/` | `.workflow/workflow.yml` | 流水线页面 **执行**（手动，无触发器） | Gitee Go 制品库（发布记录下载） |
+| Gitee Go | `.workflow/` | `.workflow/workflow.yml` | 流水线页面 **执行**（手动，无触发器） | Gitee Go 制品库 → 发布制品（release 制品库） |
 
 目录用途详见 [`.github/README.md`](.github/README.md) 与 [`.workflow/README.md`](.workflow/README.md)。
 
@@ -28,7 +28,9 @@ Windows x64 静态链接的 FFmpeg（`ffmpeg.exe` / `ffprobe.exe`），产物供
 
 1. Gitee 仓库 → **流水线** → **FFmpeg win64 静态构建** → **执行**
 2. 等待约 30~60 分钟（Gitee Go 为增值服务：单仓库一次性赠送 200 分钟 + 每月免费额度）
-3. 到 **流水线 → 发布记录** 下载 `ffmpeg-win64-static` 制品（zip + checksums.sha256）
+3. 产物先上传到通用制品库 `ffmpeg-win64-static`，随后「发布制品」阶段自动发布到 release
+   制品库并打四位版本 tag（当前 `9.1.0.x` 系列）；可在 **流水线 → 发布记录** 下载
+   zip 与 checksums.sha256
 
 流水线未配置任何自动触发器（push/PR/定时都不会触发），只能从页面手动执行。
 
@@ -62,11 +64,12 @@ ffmpeg-<版本>-win64-gpl-static.zip
 ```
 
 - 应用自动下载以 GitHub Release 为主源，Gitee Release 作为国内镜像源。
-- 两个平台的 Release 标签统一采用 `v<FFmpeg版本>`（当前为 `v9.1`）：GitHub 工作流自动按此
-  命名，在 Gitee 手动创建 Release 时也使用相同标签。
+- GitHub Release 标签为 `v<FFmpeg版本>`（当前为 `v9.1`）；Gitee 由「发布制品」插件按四位版本号
+  自动打 tag（当前为 `9.1.0.x` 系列，如 `v9.1.0.x`），引用地址按实际 tag 填写。
 - `executablePath` / `ffprobePath` 以 zip 内实际布局为准（本构建的 exe 位于
   `ffmpeg-<版本>-win64-gpl-static/` 子目录下）。
-- **不要删除或改名仓库及已被 manifest 引用的 Release tag（`v9.1`）**，否则应用内下载链接会失效。
+- **不要删除或改名仓库及已被 manifest 引用的 Release tag（如 `v9.1`、`v9.1.0.x`）**，
+  否则应用内下载链接会失效。
 
 ## 构建配置
 

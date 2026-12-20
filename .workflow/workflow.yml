@@ -14,8 +14,8 @@ displayName: FFmpeg win64 静态构建
 #   1. 在下方 variables 中更新 FFmpegVersion（如 '9.1' -> '9.2'）
 #   2. 保存后在网页手动执行流水线
 #
-# 产物：上传到 Gitee Go 制品库（「发布记录」页可下载 zip 与 checksums.sha256）。
-# 手动挂到 Gitee Release 时，标签统一使用 v<版本>（当前 v9.1），与 GitHub Release 一致。
+# 产物：先上传到 Gitee Go 通用制品库（ffmpeg-win64-static），再由「发布制品」阶段
+# 发布到 release 制品库并自动打 tag（四位版本号，9.1.0.x 系列）。
 
 variables:
   FFmpegVersion: '9.1'
@@ -99,3 +99,20 @@ stages:
         dependArtifact: FFMPEG_BUILD
         artifactRepository: default
         artifactName: ffmpeg-win64-static
+
+  # 上传与发布必须各占一个阶段：发布插件在阶段编排关系里找上游任务，
+  # 与上传步骤放同一阶段会报「找不到上游制品」（且二者并行执行存在竞态）。
+  - name: release
+    displayName: 发布制品
+    strategy: naturally
+    trigger: auto
+    executor: []
+    steps:
+      - step: publish@release_artifacts
+        name: publish_release_artifacts
+        displayName: 发布制品
+        dependArtifact: ffmpeg-win64-static
+        artifactRepository: release
+        # 四位版本号：前两段跟随 FFmpeg 版本，第四位在重复发布时自增；升级 FFmpeg 时同步更新
+        version: '9.1.0.0'
+        autoIncrement: true
