@@ -1,0 +1,101 @@
+version: '1.0'
+name: ffmpeg-win64-build
+displayName: FFmpeg win64 静态构建
+
+# Gitee Go 流水线：Windows x64 静态链接 FFmpeg（ffmpeg.exe / ffprobe.exe）。
+# 不配置 triggers —— 流水线仅可在 Gitee 网页「流水线」页手动点「执行」触发，
+# 避免消耗按分钟计费的构建时长（免费额度：单仓库一次性 200 分钟 + 每月额度）。
+#
+# 源码获取：ffmpeg.org 在国内下载极慢，改用 Gitee 官方镜像仓库
+#   git clone --depth 1 --branch n<版本> https://gitee.com/mirrors/ffmpeg.git
+# （镜像与上游 FFmpeg/FFmpeg 同步；tag 提交已与官方仓库核对一致）
+#
+# 升级 FFmpeg 版本：
+#   1. 在下方 variables 中更新 FFmpegVersion（如 '9.1' -> '9.2'）
+#   2. 保存后在网页手动执行流水线
+#
+# 产物：上传到 Gitee Go 制品库（「发布记录」页可下载 zip 与 checksums.sha256）。
+# 手动挂到 Gitee Release 时，标签统一使用 v<版本>（当前 v9.1），与 GitHub Release 一致。
+
+variables:
+  FFmpegVersion: '9.1'
+  FFmpegGitMirror: 'https://gitee.com/mirrors/ffmpeg.git'
+
+stages:
+  - name: build
+    displayName: 编译与打包
+    strategy: naturally
+    trigger: auto
+    steps:
+      - step: build@gcc
+        name: build_ffmpeg
+        displayName: 交叉编译 FFmpeg
+        # gccVersion 仅决定镜像内自带的原生 gcc；mingw 交叉工具链在 commands 里 apt 安装
+        gccVersion: 9.4
+        commands:
+          - set -e
+          - echo "FFmpeg ${FFmpegVersion} from ${FFmpegGitMirror}"
+          # mingw-w64 交叉编译器（Ubuntu 20.04 镜像；容器内默认 root，无 sudo）
+          - apt-get update
+          - apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 nasm pkg-config
+          # 每条命令独立 shell，交叉工具链装好后先自检存在
+          - x86_64-w64-mingw32-gcc --version | head -1
+          - nasm --version
+          # 从 Gitee 镜像浅克隆指定 tag（国内速度秒级完成）
+          - git clone --depth 1 --branch "n${FFmpegVersion}" "${FFmpegGitMirror}" "ffmpeg-src"
+          # tag 校验：RELEASE 文件应等于版本号（release tag 的判定标志）
+          - echo "source RELEASE = $(cat ffmpeg-src/RELEASE) (expect ${FFmpegVersion})"
+          - |
+            if [ "$(cat ffmpeg-src/RELEASE)" != "${FFmpegVersion}" ]; then
+              echo "ERROR: 镜像 tag n${FFmpegVersion} 的 RELEASE 文件不匹配，源码非官方 release 版本"; exit 1
+            fi
+          - cd ffmpeg-src
+          # 静态链接 + 不引第三方外部库（--disable-autodetect），满足应用混流（-c copy）需求
+          - ./configure --cross-prefix=x86_64-w64-mingw32- --arch=x86_64 --target-os=mingw32 --pkg-config-flags=--static --enable-gpl --enable-version3 --enable-static --disable-shared --enable-pthreads --disable-w32threads --disable-ffplay --disable-doc --disable-debug --disable-autodetect --extra-ldflags='-static'
+          - make -j$(nproc)
+          - x86_64-w64-mingw32-strip ffmpeg.exe ffprobe.exe
+          # 静态链接自检：不允许出现非系统 DLL
+          - |
+            if x86_64-w64-mingw32-objdump -p ffmpeg.exe | grep "DLL Name" | grep -Ei 'libgcc|libstdc\+\+|winpthread|avcodec|avformat|avutil|swresample|swscale'; then
+              echo "ERROR: 检测到非系统 DLL 依赖，静态链接失败"; exit 1
+            fi
+          - cd ..
+          # 打包
+          - DIST="ffmpeg-${FFmpegVersion}-win64-gpl-static"
+          - mkdir -p "dist/${DIST}" output
+          - cp "ffmpeg-src/ffmpeg.exe" "ffmpeg-src/ffprobe.exe" "dist/${DIST}/"
+          - cp "ffmpeg-src/COPYING.GPLv3" "dist/${DIST}/"
+          - |
+            cat > "dist/${DIST}/BUILD-INFO.txt" <<EOF
+            FFmpeg ${FFmpegVersion} win64 static build (GPL v3)
+            configure: --cross-prefix=x86_64-w64-mingw32- --arch=x86_64 --target-os=mingw32
+                       --pkg-config-flags=--static --enable-gpl --enable-version3
+                       --enable-static --disable-shared --enable-pthreads --disable-w32threads
+                       --disable-ffplay --disable-doc --disable-debug --disable-autodetect
+                       --extra-ldflags=-static
+            无第三方外部库，静态链接，仅依赖 Windows 系统 DLL。
+            源码: Gitee 镜像 git clone --branch n${FFmpegVersion} ${FFmpegGitMirror}
+            （镜像与上游 FFmpeg/FFmpeg 同步，tag n${FFmpegVersion} 与官方仓库一致）
+            EOF
+          - (cd dist && zip -r "${DIST}.zip" "${DIST}")
+          - (cd dist && sha256sum "${DIST}.zip" > ../output/checksums.sha256)
+          - mv "dist/${DIST}.zip" output/
+          - ls -lh output/
+        artifacts:
+          # 构建产物暂存，供上传制品任务引用
+          - name: FFMPEG_BUILD
+            path:
+              - ./output
+
+  - name: publish
+    displayName: 上传制品
+    strategy: naturally
+    trigger: auto
+    steps:
+      - step: publish@general_artifacts
+        name: publish_general_artifacts
+        displayName: 上传制品库
+        # 永久保留到制品库，「流水线 -> 发布记录」中可下载
+        dependArtifact: FFMPEG_BUILD
+        artifactRepository: default
+        artifactName: ffmpeg-win64-static
