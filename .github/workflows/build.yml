@@ -90,15 +90,28 @@ jobs:
           SHA256: ${{ needs.prepare.outputs.sha256 }}
         run: |
           set -euo pipefail
-          curl -fsSLO "https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz"
-          echo "$SHA256  ffmpeg-$VERSION.tar.xz" | sha256sum -c -
+          URL="https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz"
+          if curl -fL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 --max-time 600 -o "ffmpeg-$VERSION.tar.xz" "$URL"; then
+            echo "$SHA256  ffmpeg-$VERSION.tar.xz" | sha256sum -c -
+            tar -xf "ffmpeg-$VERSION.tar.xz"
+            echo "Using official release tarball (sha256 verified)."
+          else
+            echo "::warning::下载 $URL 失败，回退到 git clone FFmpeg tag n$VERSION"
+            rm -f "ffmpeg-$VERSION.tar.xz"
+            git clone --depth 1 --branch "n$VERSION" https://github.com/FFmpeg/FFmpeg.git "ffmpeg-src"
+            if [ "$(cat "ffmpeg-src/RELEASE" 2>/dev/null || true)" != "$VERSION" ]; then
+              echo "::error::回退源码 RELEASE 文件与版本 $VERSION 不匹配"
+              exit 1
+            fi
+            mv "ffmpeg-src" "ffmpeg-$VERSION"
+            echo "Using git clone fallback (RELEASE verified)."
+          fi
 
       - name: Configure
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          tar -xf "ffmpeg-$VERSION.tar.xz"
           cd "ffmpeg-$VERSION"
           ./configure \
             --cross-prefix=x86_64-w64-mingw32- \
@@ -210,15 +223,28 @@ jobs:
           SHA256: ${{ needs.prepare.outputs.sha256 }}
         run: |
           set -euo pipefail
-          curl -fsSLO "https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz"
-          echo "$SHA256  ffmpeg-$VERSION.tar.xz" | sha256sum -c -
+          URL="https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz"
+          if curl -fL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 --max-time 600 -o "ffmpeg-$VERSION.tar.xz" "$URL"; then
+            echo "$SHA256  ffmpeg-$VERSION.tar.xz" | sha256sum -c -
+            tar -xf "ffmpeg-$VERSION.tar.xz"
+            echo "Using official release tarball (sha256 verified)."
+          else
+            echo "::warning::下载 $URL 失败，回退到 git clone FFmpeg tag n$VERSION"
+            rm -f "ffmpeg-$VERSION.tar.xz"
+            git clone --depth 1 --branch "n$VERSION" https://github.com/FFmpeg/FFmpeg.git "ffmpeg-src"
+            if [ "$(cat "ffmpeg-src/RELEASE" 2>/dev/null || true)" != "$VERSION" ]; then
+              echo "::error::回退源码 RELEASE 文件与版本 $VERSION 不匹配"
+              exit 1
+            fi
+            mv "ffmpeg-src" "ffmpeg-$VERSION"
+            echo "Using git clone fallback (RELEASE verified)."
+          fi
 
       - name: Configure
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          tar -xf "ffmpeg-$VERSION.tar.xz"
           cd "ffmpeg-$VERSION"
           ./configure \
             --arch=x86_64 --target-os=linux \

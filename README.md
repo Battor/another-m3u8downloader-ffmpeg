@@ -112,8 +112,10 @@ Linux x64：
 - `--disable-autodetect`：不引入任何第三方外部库（无 `--enable-lib*`），
   编解码器/封装器/滤镜为 FFmpeg 内置全量，满足应用的混流（`-c copy`）需求
 - 源码获取差异：
-  - GitHub 版：下载 `https://ffmpeg.org/releases/ffmpeg-<版本>.tar.xz`，用顶部
-    `SHA256_TABLE` 校验
+  - GitHub 版：优先下载 `https://ffmpeg.org/releases/ffmpeg-<版本>.tar.xz`（curl 自动重试
+    `--retry-all-errors`），用顶部 `SHA256_TABLE` 校验；若 ffmpeg.org 连接失败，回退到
+    `git clone --depth 1 --branch n<版本> https://github.com/FFmpeg/FFmpeg.git` 并校验
+    `RELEASE` 文件等于版本号
   - Gitee 版：浅克隆 `https://gitee.com/mirrors/ffmpeg.git` 的 `n<版本>` tag，
     校验源码 `RELEASE` 文件等于版本号
 
