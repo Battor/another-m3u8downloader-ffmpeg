@@ -1,10 +1,14 @@
 version: '1.0'
 name: ffmpeg-win64-build
-displayName: FFmpeg win64 静态构建
+displayName: FFmpeg 静态构建
 
-# Gitee Go 流水线：Windows x64 静态链接 FFmpeg（ffmpeg.exe / ffprobe.exe）。
+# Gitee Go 流水线：一次执行同时构建 Windows x64 与 Linux x64 静态链接 FFmpeg。
 # 不配置 triggers —— 流水线仅可在 Gitee 网页「流水线」页手动点「执行」触发，
 # 避免消耗按分钟计费的构建时长（免费额度：单仓库一次性 200 分钟 + 每月额度）。
+#
+# 同一 step 内串行构建两平台（Windows 用 mingw-w64 交叉编译，Linux 用本机 gcc 纯静态 glibc），
+# 两份 zip 汇入同一个制品包 ffmpeg-static：
+#   ffmpeg-<版本>-win64-gpl-static.zip / ffmpeg-<版本>-linux64-gpl-static.zip
 #
 # 源码获取：ffmpeg.org 在国内下载极慢，改用 Gitee 官方镜像仓库
 #   git clone --depth 1 --branch n<版本> https://gitee.com/mirrors/ffmpeg.git
@@ -14,8 +18,8 @@ displayName: FFmpeg win64 静态构建
 #   1. 在下方 variables 中更新 FFmpegVersion（如 '9.1' -> '9.2'）
 #   2. 保存后在网页手动执行流水线
 #
-# 产物：先上传到 Gitee Go 通用制品库（ffmpeg-win64-static），再由「发布制品」阶段
-# 发布到 release 制品库并自动打 tag（四位版本号，9.1.0.x 系列）。
+# 产物：先上传到 Gitee Go 通用制品库（ffmpeg-static，含两平台 zip 与 checksums.sha256），
+# 再由「发布制品」阶段发布到 release 制品库并自动打 tag（四位版本号，9.1.0.x 系列）。
 
 variables:
   FFmpegVersion: '9.1'
@@ -29,7 +33,7 @@ stages:
     steps:
       - step: build@gcc
         name: build_ffmpeg
-        displayName: 交叉编译 FFmpeg
+        displayName: 编译并打包 FFmpeg（Windows + Linux）
         # gccVersion 仅决定镜像内自带的原生 gcc；mingw 交叉工具链在 commands 里 apt 安装
         gccVersion: 9.4
         commands:
@@ -37,9 +41,10 @@ stages:
           - echo "FFmpeg ${FFmpegVersion} from ${FFmpegGitMirror}"
           # mingw-w64 交叉编译器（Ubuntu 20.04 镜像；容器内默认 root，无 sudo）
           - apt-get update
-          - apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 nasm pkg-config
+          - apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 nasm pkg-config build-essential zip
           # 每条命令独立 shell，交叉工具链装好后先自检存在
           - x86_64-w64-mingw32-gcc --version | head -1
+          - gcc --version | head -1
           - nasm --version
           # 从 Gitee 镜像浅克隆指定 tag（国内速度秒级完成）
           - git clone --depth 1 --branch "n${FFmpegVersion}" "${FFmpegGitMirror}" "ffmpeg-src"
@@ -60,13 +65,13 @@ stages:
               echo "ERROR: 检测到非系统 DLL 依赖，静态链接失败"; exit 1
             fi
           - cd ..
-          # 打包
-          - DIST="ffmpeg-${FFmpegVersion}-win64-gpl-static"
-          - mkdir -p "dist/${DIST}" output
-          - cp "ffmpeg-src/ffmpeg.exe" "ffmpeg-src/ffprobe.exe" "dist/${DIST}/"
-          - cp "ffmpeg-src/COPYING.GPLv3" "dist/${DIST}/"
+          # Windows 打包
+          - WIN_DIST="ffmpeg-${FFmpegVersion}-win64-gpl-static"
+          - mkdir -p "dist/${WIN_DIST}" output
+          - cp "ffmpeg-src/ffmpeg.exe" "ffmpeg-src/ffprobe.exe" "dist/${WIN_DIST}/"
+          - cp "ffmpeg-src/COPYING.GPLv3" "dist/${WIN_DIST}/"
           - |
-            cat > "dist/${DIST}/BUILD-INFO.txt" <<EOF
+            cat > "dist/${WIN_DIST}/BUILD-INFO.txt" <<EOF
             FFmpeg ${FFmpegVersion} win64 static build (GPL v3)
             configure: --cross-prefix=x86_64-w64-mingw32- --arch=x86_64 --target-os=mingw32
                        --pkg-config-flags=--static --enable-gpl --enable-version3
@@ -77,12 +82,51 @@ stages:
             源码: Gitee 镜像 git clone --branch n${FFmpegVersion} ${FFmpegGitMirror}
             （镜像与上游 FFmpeg/FFmpeg 同步，tag n${FFmpegVersion} 与官方仓库一致）
             EOF
-          - (cd dist && zip -r "${DIST}.zip" "${DIST}")
-          - (cd dist && sha256sum "${DIST}.zip" > ../output/checksums.sha256)
-          - mv "dist/${DIST}.zip" output/
+          - (cd dist && zip -r "${WIN_DIST}.zip" "${WIN_DIST}")
+          - mv "dist/${WIN_DIST}.zip" output/
+          # Linux 原生构建：复用同一 ffmpeg-src（Windows 产物已打包到 output/，distclean 不影响）
+          - cd ffmpeg-src
+          - make distclean
+          # 纯静态 glibc；--disable-x86asm 规避镜像内 nasm 版本过旧（FFmpeg 9.1 要求 nasm >= 2.13）
+          - ./configure --arch=x86_64 --target-os=linux --pkg-config-flags=--static --enable-gpl --enable-version3 --enable-static --disable-shared --enable-pthreads --disable-ffplay --disable-doc --disable-debug --disable-autodetect --disable-x86asm --extra-ldflags='-static'
+          - make -j$(nproc)
+          - strip ffmpeg ffprobe
+          # 静态链接自检：ldd 对静态二进制输出 not a dynamic executable 且退出码为 1，需按文本判断
+          - |
+            LDD_OUT=$(ldd ./ffmpeg 2>&1 || true)
+            echo "$LDD_OUT"
+            case "$LDD_OUT" in
+              *"not a dynamic executable"*) ;;
+              *) echo "ERROR: 检测到动态库依赖，静态链接失败"; exit 1 ;;
+            esac
+          - ./ffmpeg -version | head -5
+          - ./ffmpeg -hide_banner -formats | grep -E "(mov,mp4|matroska|mpegts)" | head -5
+          - cd ..
+          # Linux 打包
+          - LINUX_DIST="ffmpeg-${FFmpegVersion}-linux64-gpl-static"
+          - mkdir -p "dist/${LINUX_DIST}"
+          - cp "ffmpeg-src/ffmpeg" "ffmpeg-src/ffprobe" "dist/${LINUX_DIST}/"
+          - cp "ffmpeg-src/COPYING.GPLv3" "dist/${LINUX_DIST}/"
+          - |
+            cat > "dist/${LINUX_DIST}/BUILD-INFO.txt" <<EOF
+            FFmpeg ${FFmpegVersion} linux64 static build (GPL v3)
+            configure: --arch=x86_64 --target-os=linux
+                       --pkg-config-flags=--static --enable-gpl --enable-version3
+                       --enable-static --disable-shared --enable-pthreads
+                       --disable-ffplay --disable-doc --disable-debug --disable-autodetect
+                       --disable-x86asm --extra-ldflags=-static
+            纯静态 glibc 链接（ldd 输出 not a dynamic executable），无第三方外部库。
+            源码: Gitee 镜像 git clone --branch n${FFmpegVersion} ${FFmpegGitMirror}
+            （镜像与上游 FFmpeg/FFmpeg 同步，tag n${FFmpegVersion} 与官方仓库一致）
+            EOF
+          - (cd dist && zip -r "${LINUX_DIST}.zip" "${LINUX_DIST}")
+          - mv "dist/${LINUX_DIST}.zip" output/
+          # 一份 checksums.sha256 覆盖两平台 zip（先 win64 后 linux64）
+          - (cd output && sha256sum "${WIN_DIST}.zip" "${LINUX_DIST}.zip" > checksums.sha256)
+          - cat output/checksums.sha256
           - ls -lh output/
         artifacts:
-          # 构建产物暂存，供上传制品任务引用
+          # 构建产物暂存，供上传制品任务引用（同一制品包包含两平台 zip）
           - name: FFMPEG_BUILD
             path:
               - ./output
@@ -98,7 +142,7 @@ stages:
         # 永久保留到制品库，「流水线 -> 发布记录」中可下载
         dependArtifact: FFMPEG_BUILD
         artifactRepository: default
-        artifactName: ffmpeg-win64-static
+        artifactName: ffmpeg-static
 
   # 上传与发布必须各占一个阶段：发布插件在阶段编排关系里找上游任务，
   # 与上传步骤放同一阶段会报「找不到上游制品」（且二者并行执行存在竞态）。
@@ -111,7 +155,8 @@ stages:
       - step: publish@release_artifacts
         name: publish_release_artifacts
         displayName: 发布制品
-        dependArtifact: ffmpeg-win64-static
+        # ffmpeg-static 制品包含 win64 与 linux64 两份 zip
+        dependArtifact: ffmpeg-static
         artifactRepository: release
         # 四位版本号：前两段跟随 FFmpeg 版本，第四位在重复发布时自增；升级 FFmpeg 时同步更新
         version: '9.1.0.0'
