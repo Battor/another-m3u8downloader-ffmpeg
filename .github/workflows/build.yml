@@ -1,9 +1,11 @@
-name: Build FFmpeg (win64 static)
+name: Build FFmpeg (win64 + linux64 static)
 
 # 手动触发：Actions 页面选本工作流 -> Run workflow，可填版本与 Release 标签。
-# 构建目标：Windows x64 静态链接 GPL 版 ffmpeg.exe / ffprobe.exe（不依赖任何第三方动态库），
+# 一次运行同时构建两平台静态链接 GPL 版：
+#   - Windows x64：mingw-w64 交叉编译 ffmpeg.exe / ffprobe.exe（不依赖任何第三方动态库）
+#   - Linux x64：本机 gcc 编译纯静态 glibc ffmpeg / ffprobe（--disable-x86asm）
 # 裁剪掉 ffplay 与文档，其余编解码器/封装器/滤镜为 FFmpeg 内置全量（无 --enable-lib*）。
-# 产物发布到 GitHub Release，供 AnotherM3U8Downloader 的应用内自动下载使用。
+# 产物发布到 GitHub Release：Windows 用 v<版本>，Linux 用 v<版本>-linux。
 
 on:
   workflow_dispatch:
@@ -13,7 +15,7 @@ on:
         required: false
         default: '9.1'
       release_tag:
-        description: 'Release 标签（留空自动使用 v<版本>）'
+        description: 'Windows Release 标签（留空自动使用 v<版本>；Linux 使用 <标签>-linux）'
         required: false
         default: ''
       run_wine_smoke_test:
@@ -36,9 +38,15 @@ env:
     }
 
 jobs:
-  build:
+  prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      sha256: ${{ steps.meta.outputs.sha256 }}
+      tag: ${{ steps.meta.outputs.tag }}
+      tag_linux: ${{ steps.meta.outputs.tag_linux }}
+      win_dir: ${{ steps.meta.outputs.win_dir }}
+      linux_dir: ${{ steps.meta.outputs.linux_dir }}
     steps:
       - name: Resolve version and sha256
         id: meta
@@ -58,9 +66,16 @@ jobs:
             echo "version=$VERSION"
             echo "sha256=$SHA"
             echo "tag=$TAG"
-            echo "zipname=ffmpeg-$VERSION-win64-gpl-static"
+            echo "tag_linux=${TAG}-linux"
+            echo "win_dir=ffmpeg-$VERSION-win64-gpl-static"
+            echo "linux_dir=ffmpeg-$VERSION-linux64-gpl-static"
           } >> "$GITHUB_OUTPUT"
 
+  build-windows:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
       - name: Install cross toolchain
         run: |
           sudo apt-get update
@@ -71,8 +86,8 @@ jobs:
 
       - name: Download and verify source
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
-          SHA256: ${{ steps.meta.outputs.sha256 }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA256: ${{ needs.prepare.outputs.sha256 }}
         run: |
           set -euo pipefail
           curl -fsSLO "https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz"
@@ -80,7 +95,7 @@ jobs:
 
       - name: Configure
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           tar -xf "ffmpeg-$VERSION.tar.xz"
@@ -98,7 +113,7 @@ jobs:
 
       - name: Build
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           cd "ffmpeg-$VERSION"
@@ -108,7 +123,7 @@ jobs:
 
       - name: Verify static linkage
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           DLLS=$(x86_64-w64-mingw32-objdump -p "ffmpeg-$VERSION/ffmpeg.exe" | grep "DLL Name" | sort -u)
@@ -120,13 +135,14 @@ jobs:
 
       - name: Package
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA256: ${{ needs.prepare.outputs.sha256 }}
+          DIR: ${{ needs.prepare.outputs.win_dir }}
         run: |
           set -euo pipefail
-          DIR="ffmpeg-$VERSION-win64-gpl-static"
-          mkdir -p "dist/$DIR"
-          cp "ffmpeg-$VERSION/ffmpeg.exe" "ffmpeg-$VERSION/ffprobe.exe" "dist/$DIR/"
-          cp "ffmpeg-$VERSION/COPYING.GPLv3" "dist/$DIR/"
+          mkdir -p "dist/win/$DIR"
+          cp "ffmpeg-$VERSION/ffmpeg.exe" "ffmpeg-$VERSION/ffprobe.exe" "dist/win/$DIR/"
+          cp "ffmpeg-$VERSION/COPYING.GPLv3" "dist/win/$DIR/"
           {
             echo "FFmpeg $VERSION win64 static build (GPL v3)"
             echo ""
@@ -139,10 +155,10 @@ jobs:
             echo ""
             echo "无第三方外部库（无 --enable-lib*），静态链接，仅依赖 Windows 系统 DLL。"
             echo "源码: https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz"
-            echo "sha256: ${{ steps.meta.outputs.sha256 }}"
-          } > "dist/$DIR/BUILD-INFO.txt"
-          (cd dist && zip -r "$DIR.zip" "$DIR")
-          (cd dist && sha256sum "$DIR.zip" > checksums.sha256)
+            echo "sha256: $SHA256"
+          } > "dist/win/$DIR/BUILD-INFO.txt"
+          (cd dist/win && zip -r "$DIR.zip" "$DIR")
+          (cd dist/win && sha256sum "$DIR.zip" > checksums.sha256)
           {
             echo "FFmpeg $VERSION · Windows x64 · 静态链接 · GPL v3"
             echo ""
@@ -153,37 +169,167 @@ jobs:
             echo "### 应用内自动下载"
             echo "在 AnotherM3U8Downloader 的 ffmpeg-manifest.json 中填写本 zip 的 URL 与 sha256，"
             echo "\`executablePath\` = \`ffmpeg.exe\`，\`ffprobePath\` = \`ffprobe.exe\`（zip 根目录布局）。"
-          } > dist/release-notes.md
-          cat dist/checksums.sha256
+          } > dist/win/release-notes.md
+          cat dist/win/checksums.sha256
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ffmpeg-${{ steps.meta.outputs.version }}-win64-gpl-static
-          path: dist/*
+          name: ffmpeg-${{ needs.prepare.outputs.version }}-win64-gpl-static
+          path: dist/win/*
 
       - name: Wine smoke test
         if: ${{ inputs.run_wine_smoke_test }}
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DIR: ${{ needs.prepare.outputs.win_dir }}
         run: |
           set -euo pipefail
           sudo apt-get install -y --no-install-recommends wine64
           WINE=$(command -v wine64 || command -v wine)
-          EXE="dist/ffmpeg-$VERSION-win64-gpl-static/ffmpeg.exe"
+          EXE="dist/win/$DIR/ffmpeg.exe"
           test -f "$EXE"
           WINEDEBUG=-all "$WINE" "$EXE" -version | head -20
           WINEDEBUG=-all "$WINE" "$EXE" -hide_banner -formats \
             | grep -E "(mov,mp4|matroska|mpegts)" | head -5
 
-      - name: Publish release
+  build-linux:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Install build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential nasm pkg-config zip
+
+      - name: Download and verify source
         env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.meta.outputs.version }}
-          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA256: ${{ needs.prepare.outputs.sha256 }}
         run: |
           set -euo pipefail
-          cd dist
+          curl -fsSLO "https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz"
+          echo "$SHA256  ffmpeg-$VERSION.tar.xz" | sha256sum -c -
+
+      - name: Configure
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          tar -xf "ffmpeg-$VERSION.tar.xz"
+          cd "ffmpeg-$VERSION"
+          ./configure \
+            --arch=x86_64 --target-os=linux \
+            --pkg-config-flags=--static \
+            --enable-gpl --enable-version3 \
+            --enable-static --disable-shared \
+            --enable-pthreads \
+            --disable-ffplay \
+            --disable-doc --disable-debug --disable-autodetect \
+            --disable-x86asm \
+            --extra-ldflags='-static'
+
+      - name: Build
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd "ffmpeg-$VERSION"
+          make -j"$(nproc)"
+          strip ffmpeg ffprobe
+          ls -lh ffmpeg ffprobe
+
+      - name: Verify static linkage and smoke test
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd "ffmpeg-$VERSION"
+          LDD_OUT=$(ldd ./ffmpeg 2>&1 || true)
+          echo "$LDD_OUT"
+          case "$LDD_OUT" in
+            *"not a dynamic executable"*) ;;
+            *)
+              echo "::error::检测到动态库依赖，静态链接失败"
+              exit 1
+              ;;
+          esac
+          ./ffmpeg -version | head -5
+          ./ffmpeg -hide_banner -formats | grep -E "(mov,mp4|matroska|mpegts)" | head -5
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA256: ${{ needs.prepare.outputs.sha256 }}
+          DIR: ${{ needs.prepare.outputs.linux_dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p "dist/linux/$DIR"
+          cp "ffmpeg-$VERSION/ffmpeg" "ffmpeg-$VERSION/ffprobe" "dist/linux/$DIR/"
+          cp "ffmpeg-$VERSION/COPYING.GPLv3" "dist/linux/$DIR/"
+          {
+            echo "FFmpeg $VERSION linux64 static build (GPL v3)"
+            echo ""
+            echo "configure flags:"
+            echo "  --arch=x86_64 --target-os=linux"
+            echo "  --pkg-config-flags=--static --enable-gpl --enable-version3"
+            echo "  --enable-static --disable-shared --enable-pthreads"
+            echo "  --disable-ffplay --disable-doc --disable-debug --disable-autodetect"
+            echo "  --disable-x86asm --extra-ldflags=-static"
+            echo ""
+            echo "纯静态 glibc 链接（ldd 输出 not a dynamic executable），无第三方外部库。"
+            echo "源码: https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz"
+            echo "sha256: $SHA256"
+          } > "dist/linux/$DIR/BUILD-INFO.txt"
+          (cd dist/linux && zip -r "$DIR.zip" "$DIR")
+          (cd dist/linux && sha256sum "$DIR.zip" > checksums.sha256)
+          {
+            echo "FFmpeg $VERSION · Linux x64 · 静态链接 · GPL v3"
+            echo ""
+            echo "### 资产"
+            echo "- \`$DIR.zip\` — 解压后根目录含 \`ffmpeg\`、\`ffprobe\`、许可证与构建信息"
+            echo "- \`checksums.sha256\` — 上述 zip 的 sha256"
+            echo ""
+            echo "### 应用内自动下载"
+            echo "在 AnotherM3U8Downloader 的 ffmpeg-manifest.json 中填写本 zip 的 URL 与 sha256，"
+            echo "\`executablePath\` = \`ffmpeg\`，\`ffprobePath\` = \`ffprobe\`（zip 根目录布局）。"
+          } > dist/linux/release-notes.md
+          cat dist/linux/checksums.sha256
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-${{ needs.prepare.outputs.version }}-linux64-gpl-static
+          path: dist/linux/*
+
+  publish:
+    needs: [prepare, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-${{ needs.prepare.outputs.version }}-win64-gpl-static
+          path: dist/win
+
+      - name: Download Linux artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-${{ needs.prepare.outputs.version }}-linux64-gpl-static
+          path: dist/linux
+
+      - name: Publish releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TAG_LINUX: ${{ needs.prepare.outputs.tag_linux }}
+        run: |
+          set -euo pipefail
+          echo "::group::Windows release $TAG"
+          cd dist/win
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" *.zip checksums.sha256 --clobber --repo "$GITHUB_REPOSITORY"
           else
@@ -193,3 +339,16 @@ jobs:
               --title "FFmpeg $VERSION win64 static (GPL)" \
               --notes-file release-notes.md
           fi
+          echo "::endgroup::"
+          echo "::group::Linux release $TAG_LINUX"
+          cd ../linux
+          if gh release view "$TAG_LINUX" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG_LINUX" *.zip checksums.sha256 --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG_LINUX" *.zip checksums.sha256 \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "FFmpeg $VERSION linux64 static (GPL)" \
+              --notes-file release-notes.md
+          fi
+          echo "::endgroup::"
